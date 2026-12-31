@@ -9,7 +9,7 @@ from physrisk.data.scenario_year_resolution import (
     ScenarioYear,
     ScenarioYearResolver,
 )
-from physrisk.data.zarr_reader import ZarrReader
+from physrisk.data.zarr_reader import SamplingSpec, ZarrReader
 from physrisk.kernel.hazards import (
     Drought,
     Fire,
@@ -99,22 +99,31 @@ class PregeneratedHazardModel(HazardModel):
         self, requests: Sequence[HazardDataRequest]
     ) -> dict[HazardDataRequest, HazardDataResponse]:
         """Group compatible requests and retrieve their data concurrently."""
-        batches: dict[tuple[type[Hazard], str, str | None], list[HazardDataRequest]] = (
-            defaultdict(list)
-        )
+        batches: dict[
+            tuple[type[Hazard], str, str | None, int | None], list[HazardDataRequest]
+        ] = defaultdict(list)
         for request in requests:
+            provider = self.hazard_data_providers.get(request.hazard_type)
+            # Only the native cascading provider supports heterogeneous sampling.
+            # Keep the scalar-buffer contract for custom providers.
+            legacy_buffer = (
+                None
+                if type(provider) is CascadingHazardDataProvider
+                else request.buffer
+            )
             batches[
                 (
                     request.hazard_type,
                     request.indicator_id,
                     request.hint.group_key() if request.hint is not None else None,
+                    legacy_buffer,
                 )
             ].append(request)
 
         batch_results = await asyncio.gather(
             *(
                 self._get_batch_data(hazard_type, indicator_id, batch[0].hint, batch)
-                for (hazard_type, indicator_id, _), batch in batches.items()
+                for (hazard_type, indicator_id, _, _buffer), batch in batches.items()
             )
         )
         return {
@@ -132,15 +141,24 @@ class PregeneratedHazardModel(HazardModel):
     ) -> dict[HazardDataRequest, HazardDataResponse]:
         """Retrieve and unpack one batch of compatible hazard data requests."""
         responses: dict[HazardDataRequest, HazardDataResponse] = {}
-        sampling_point_index: dict[tuple[float, float, int | None], int] = {}
+        provider = self.hazard_data_providers.get(hazard_type)
+        native_sampling = type(provider) is CascadingHazardDataProvider
+        sampling_point_index: dict[SamplingSpec, int] = {}
+        request_indices: dict[HazardDataRequest, int] = {}
         is_event = indicator_data(hazard_type, indicator_id) == IndicatorData.EVENT
         nan_is_zero = (hazard_type, indicator_id) in self._nan_is_zero
         nan_is_no_data = (hazard_type, indicator_id) in self._nan_is_no_data
         non_negative = nan_is_zero
         for request in batch:
-            sampling_point = (request.latitude, request.longitude, request.buffer)
-            if sampling_point not in sampling_point_index:
-                sampling_point_index[sampling_point] = len(sampling_point_index)
+            sampling_point = SamplingSpec(
+                request.longitude,
+                request.latitude,
+                request.buffer,
+                request.geometry if native_sampling else None,
+            )
+            request_indices[request] = sampling_point_index.setdefault(
+                sampling_point, len(sampling_point_index)
+            )
 
         scenarios = list(dict.fromkeys(request.scenario for request in batch))
         years = list(
@@ -148,11 +166,10 @@ class PregeneratedHazardModel(HazardModel):
                 request.year for request in batch if request.scenario != "historical"
             )
         )
-        latitudes = np.array([latitude for latitude, _, _ in sampling_point_index])
-        longitudes = np.array([longitude for _, longitude, _ in sampling_point_index])
-        buffers = [buffer for _, _, buffer in sampling_point_index]
-
-        hazard_data_provider = self.hazard_data_providers.get(hazard_type)
+        specs = list(sampling_point_index)
+        latitudes = np.array([spec.latitude for spec in specs])
+        longitudes = np.array([spec.longitude for spec in specs])
+        hazard_data_provider = provider
         if hazard_data_provider is None:
             no_provider_err = Exception(
                 f"no hazard data provider for hazard type {hazard_type.__name__}"
@@ -162,15 +179,28 @@ class PregeneratedHazardModel(HazardModel):
                 for request in batch
             }
 
-        results = await hazard_data_provider.get_data(
-            longitudes,
-            latitudes,
-            indicator_id=indicator_id,
-            scenarios=scenarios,
-            years=years,
-            hint=hint,
-            buffer=buffers[0],
-        )
+        if type(hazard_data_provider) is CascadingHazardDataProvider and any(
+            not spec.is_point for spec in specs
+        ):
+            results = await hazard_data_provider.get_data(
+                longitudes,
+                latitudes,
+                indicator_id=indicator_id,
+                scenarios=scenarios,
+                years=years,
+                hint=hint,
+                sampling_specs=specs,
+            )
+        else:
+            results = await hazard_data_provider.get_data(
+                longitudes,
+                latitudes,
+                indicator_id=indicator_id,
+                scenarios=scenarios,
+                years=years,
+                hint=hint,
+                buffer=specs[0].buffer,
+            )
 
         for request in batch:
             key = ScenarioYear(
@@ -184,8 +214,7 @@ class PregeneratedHazardModel(HazardModel):
                 )
                 continue
 
-            sampling_point = (request.latitude, request.longitude, request.buffer)
-            index = sampling_point_index[sampling_point]
+            index = request_indices[request]
             if not bool(result.coverage_mask[index]):
                 responses[request] = HazardDataFailedResponse(reason="out of bounds")
                 continue

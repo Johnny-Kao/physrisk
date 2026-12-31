@@ -9,7 +9,6 @@ from typing import (
 )
 
 import numpy as np
-from shapely import Point
 from typing_extensions import Protocol
 from zarr.storage import StoreLike
 
@@ -21,7 +20,7 @@ from .scenario_year_resolution import (
     ScenarioYearResolver,
     WeightedSum,
 )
-from .zarr_reader import ZarrReader
+from .zarr_reader import SamplingSpec, ZarrReader
 
 
 @dataclass
@@ -156,6 +155,7 @@ class CascadingHazardDataProvider:
         years: Sequence[int],
         hint: Optional[HazardDataHint] = None,
         buffer: Optional[int] = None,
+        sampling_specs: Optional[Sequence[SamplingSpec]] = None,
     ) -> Dict[ScenarioYear, ScenarioYearResult]:
         """Returns data for set of latitude and longitudes.
 
@@ -166,7 +166,8 @@ class CascadingHazardDataProvider:
             scenarios (Sequence[str]): Identifier of scenario, e.g. ssp585 (SSP 585), rcp8p5 (RCP 8.5).
             years (Sequence[int]): Projection years, e.g. [2050, 2080].
             hint (Optional[HazardDataHint], optional): Hint. Defaults to None.
-            buffer (Optional[int], optional): _description_. Buffer around each point.
+            buffer (Optional[int], optional): Buffer around each point.
+            sampling_specs: Optional per-coordinate sampling definitions for native mixed batches.
 
         Returns:
             Dict[ScenarioYear, ScenarioYearResult]: Results.
@@ -175,6 +176,10 @@ class CascadingHazardDataProvider:
             DataSourcingError: A selected array does not exist.
             ValueError: Selected arrays have inconsistent geographic coverage or units.
         """
+        if sampling_specs is not None and (
+            len(sampling_specs) != len(longitudes) or len(latitudes) != len(longitudes)
+        ):
+            raise ValueError("sampling specs must be aligned with coordinates")
         requested_scenario_years = [
             ScenarioYear(scenario, year)
             for scenario in scenarios
@@ -249,6 +254,17 @@ class CascadingHazardDataProvider:
                 resource,
                 weighted_sums_by_request,
                 buffer,
+                **(
+                    {
+                        "sampling_specs": [
+                            spec
+                            for spec, covered in zip(sampling_specs, coverage_mask)
+                            if covered
+                        ]
+                    }
+                    if sampling_specs is not None
+                    else {}
+                ),
             )
             for requested_scenario_year, partial_result in resource_results.items():
                 partial_results_by_request.setdefault(
@@ -318,6 +334,8 @@ class CascadingHazardDataProvider:
         resource: HazardResource,
         weighted_sums_by_request: Dict[ScenarioYear, WeightedSum],
         buffer: Optional[int],
+        *,
+        sampling_specs: Optional[Sequence[SamplingSpec]] = None,
     ) -> dict[ScenarioYear, ScenarioYearResult]:
         """Get data for all scenarios and years using just a single HazardResource as the source.
         The importance of this is that interpolation of years is assumed to be feasible within the same resource as this
@@ -344,6 +362,11 @@ class CascadingHazardDataProvider:
                         buffer,
                         resource.path_for_scenario_year(
                             source_scenario_year.scenario, source_scenario_year.year
+                        ),
+                        **(
+                            {"sampling_specs": sampling_specs}
+                            if sampling_specs is not None
+                            else {}
                         ),
                     )
                     for source_scenario_year in source_scenario_years
@@ -424,9 +447,22 @@ class CascadingHazardDataProvider:
         longitudes: np.ndarray,
         buffer: Optional[int],
         concrete_path: str,
+        *,
+        sampling_specs: Optional[Sequence[SamplingSpec]] = None,
     ):
         in_bounds_mask = None
-        if buffer is None:
+        if sampling_specs is not None:
+            (
+                values,
+                in_bounds_mask,
+                indices,
+                units,
+            ) = await self._reader.get_sampled_curves_async(
+                concrete_path,
+                sampling_specs,
+                self._interpolation,
+            )
+        elif buffer is None:
             (
                 values,
                 in_bounds_mask,
@@ -446,15 +482,7 @@ class CascadingHazardDataProvider:
             values, indices, units = await self._reader.get_max_curves_async(
                 concrete_path,
                 [
-                    (
-                        Point(longitude, latitude)
-                        if buffer == 0
-                        else Point(longitude, latitude).buffer(
-                            ZarrReader._get_equivalent_buffer_in_arc_degrees(
-                                latitude, buffer
-                            )
-                        )
-                    )
+                    SamplingSpec(longitude, latitude, buffer).shape()
                     for longitude, latitude in zip(longitudes, latitudes)
                 ],
                 self._interpolation,
