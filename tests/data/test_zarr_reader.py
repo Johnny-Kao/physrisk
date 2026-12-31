@@ -8,8 +8,10 @@ import numpy as np
 import pytest
 import zarr
 import zarr.storage
+from shapely import box
 
 from physrisk.data.zarr_reader import (
+    SamplingSpec,
     ZarrReader,
     _chunk_limiter,
     configure_zarr_concurrency,
@@ -312,3 +314,29 @@ def test_chunk_limit_applies_to_reads_on_the_zarr_loop(restore_zarr_concurrency)
     assert type(z._async_array.codec_pipeline).__name__ == "LimitedCodecPipeline"
     np.testing.assert_array_equal(z[0, :, :], np.ones((20, 20)))
     assert store.stats.max_in_flight == 4
+
+
+def test_mixed_sampling_reads_shared_chunk_once():
+    store = CountingMemoryStore()
+    root = zarr.open_group(store=store, mode="w", zarr_format=2)
+    z = create_test_array(root, "array", shape=(2, 4, 4), chunks=(2, 4, 4))
+    z.attrs["transform_mat3x3"] = [1.0, 0.0, 0.0, 0.0, -1.0, 4.0, 0.0, 0.0, 1.0]
+    z.attrs["index_values"] = [10.0, 100.0]
+    z.attrs["crs"] = "epsg:4326"
+    raster = np.arange(16).reshape(4, 4)
+    z[:, :, :] = np.stack([raster, raster + 100])
+    reader = ZarrReader(store)
+    area = box(0.25, 1.25, 2.75, 3.75)
+    specs = [
+        SamplingSpec(1.5, 2.5),
+        SamplingSpec(1.5, 2.5, geometry=area),
+        SamplingSpec(1.5, 2.5, geometry=area),
+    ]
+    store.gets.clear()
+    values, bounds, indices, _ = asyncio.run(
+        reader.get_sampled_curves_async("array", specs, "floor")
+    )
+    np.testing.assert_array_equal(values, [[5, 105], [10, 110], [10, 110]])
+    np.testing.assert_array_equal(bounds, [True, True, True])
+    np.testing.assert_array_equal(indices, [10.0, 100.0])
+    assert store.gets["array/0.0.0"] == 1
